@@ -156,3 +156,25 @@ class TestNegotiatorOverride:
         source = self._source("Client may terminate at any time without notice.")
         parsed = agent._parse_response(self._model_says_negotiate(), source)
         assert parsed["negotiation_advice"]["clause_001"]["recommended_action"] == "negotiate"
+
+
+class TestActionConsistency:
+    """RED/YELLOW is never plain ACCEPT; GREEN is never NEGOTIATE (the model flips between runs)."""
+
+    def _source_with(self, level: RiskLevel, label: RiskLabel, score: float):
+        src = TestNegotiatorOverride()._source("Client may terminate at any time without notice.")
+        c = src.clauses[0]
+        c.risk_level, c.risk_label, c.severity_score = level, label, score
+        return src
+
+    def test_yellow_clause_with_accept_becomes_negotiate(self):
+        raw = {"negotiation_advice": [{"clause_id": "clause_001", "recommended_action": "accept"}]}
+        parsed = NegotiatorAgent(MagicMock())._parse_response(raw, self._source_with(RiskLevel.YELLOW, RiskLabel.MEDIUM, 5.5))
+        advice = parsed["negotiation_advice"]["clause_001"]
+        assert advice["recommended_action"] == "negotiate"
+        assert advice["pushback_rationale"]
+
+    def test_green_clause_with_negotiate_becomes_accept(self):
+        raw = {"negotiation_advice": [{"clause_id": "clause_001", "recommended_action": "negotiate", "pushback_rationale": "x"}]}
+        parsed = NegotiatorAgent(MagicMock())._parse_response(raw, self._source_with(RiskLevel.GREEN, RiskLabel.LOW, 2.0))
+        assert parsed["negotiation_advice"]["clause_001"]["recommended_action"] == "accept"

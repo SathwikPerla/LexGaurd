@@ -45,6 +45,7 @@ _BACKOFF_MAX: float = 30.0
 
 # Max tokens — negotiator output for 5+ complex clauses needs 7000+ tokens
 MAX_TOKENS_JSON: int = 8192
+_ANALYSIS_SEED: int = 42  # fixed seed for JSON (analysis) calls
 MAX_TOKENS_TEXT: int = 2048
 MAX_TOKENS_CHAT: int = 4096  # chat answers include negotiation strategy + alt wording
 
@@ -291,12 +292,15 @@ class LLMClient:
         system_text: str,
         messages: list[dict[str, str]],
         max_tokens: int,
+        deterministic: bool = False,
     ) -> str:
         """Try each configured fallback provider in order (name kept for the 3 call sites)."""
         errors: list[str] = []
         for provider in self._fallbacks:
             try:
-                return self._call_openai_compatible(provider, system_text, messages, max_tokens)
+                return self._call_openai_compatible(
+                    provider, system_text, messages, max_tokens, deterministic=deterministic
+                )
             except LLMCallError as exc:
                 errors.append(f"{provider['label']}: {str(exc)[:200]}")
                 logger.warning(
@@ -311,6 +315,7 @@ class LLMClient:
         system_text: str,
         messages: list[dict[str, str]],
         max_tokens: int,
+        deterministic: bool = False,
     ) -> str:
         """One provider, with retry on 429/5xx/network errors (runs inside asyncio.to_thread)."""
         import time
@@ -322,6 +327,11 @@ class LLMClient:
             "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system_text}, *messages],
         }
+        if deterministic:
+            # Same document must give the same analysis: no sampling randomness.
+            payload["temperature"] = 0
+            if provider["label"] != "gemini":  # Gemini's OpenAI-compat endpoint rejects `seed`
+                payload["seed"] = _ANALYSIS_SEED
         effort = os.getenv("GEMINI_REASONING_EFFORT")
         if effort and provider["label"] == "gemini":
             payload["reasoning_effort"] = effort
@@ -332,8 +342,10 @@ class LLMClient:
         headers = {"Authorization": f"Bearer {provider['key']}"}
         timeout = httpx.Timeout(max(30.0, CALL_TIMEOUT_SECONDS - 20.0), connect=15.0)
         last_error: BaseException | None = None
+        retry_after_s = 0.0
 
         for attempt in range(1, _MAX_ATTEMPTS + 1):
+            retry_after_s = 0.0
             try:
                 resp = httpx.post(
                     f"{provider['base_url']}/chat/completions",
@@ -345,7 +357,13 @@ class LLMClient:
                 last_error = exc
             else:
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    last_error = LLMCallError(f"Fallback LLM HTTP {resp.status_code}")
+                    last_error = LLMCallError(
+                        f"Fallback LLM HTTP {resp.status_code}: {resp.text[:200]}"
+                    )
+                    try:  # providers say how long to wait (free tiers limit tokens per minute)
+                        retry_after_s = min(60.0, float(resp.headers.get("retry-after", 0)))
+                    except ValueError:
+                        retry_after_s = 0.0
                 elif resp.status_code >= 400:
                     # Never log the key; provider error bodies do not echo it.
                     raise LLMCallError(
@@ -365,10 +383,10 @@ class LLMClient:
                     "Fallback LLM call retrying",
                     extra={"provider": provider["label"], "attempt": attempt, "error": str(last_error)[:200]},
                 )
-                time.sleep(min(_BACKOFF_MAX, _BACKOFF_MIN * (2 ** (attempt - 1))))
+                time.sleep(max(retry_after_s, min(_BACKOFF_MAX, _BACKOFF_MIN * (2 ** (attempt - 1)))))
 
         raise LLMCallError(
-            f"Fallback LLM call failed after {_MAX_ATTEMPTS} attempts."
+            f"Fallback LLM call failed after {_MAX_ATTEMPTS} attempts: {str(last_error)[:250]}"
         ) from last_error
 
     def _build_client(self):  # type: ignore[return]
@@ -378,7 +396,7 @@ class LLMClient:
 
     # ── Sync call (runs in asyncio.to_thread) ────────────────────────────────
 
-    def _call_json_sync(self, system_prompt: str, user_prompt: str) -> Any:
+    def _call_json_sync(self, system_prompt: str, user_prompt: str, max_tokens: int | None = None) -> Any:
         """
         Synchronous Claude call requesting JSON output, with retry and caching.
 
@@ -386,10 +404,14 @@ class LLMClient:
         processes multiple documents, the system prompt is served from cache
         after the first call (saves ~90% of input token cost for that portion).
         """
+        # Free tiers (Groq) count max_tokens against the per-minute/per-day budget: ask only for what is needed.
+        limit = min(max_tokens, MAX_TOKENS_JSON) if max_tokens else MAX_TOKENS_JSON
         gemini_messages = [{"role": "user", "content": user_prompt}]
         if self._client is None:  # no Anthropic key: Gemini-only mode
             return _extract_json(
-                self._gemini_complete(system_prompt, gemini_messages, MAX_TOKENS_JSON)
+                self._gemini_complete(
+                    system_prompt, gemini_messages, limit, deterministic=True
+                )
             )
 
         @tenacity.retry(
@@ -407,7 +429,8 @@ class LLMClient:
         def _call() -> str:
             response = self._client.beta.prompt_caching.messages.create(
                 model=self._model_name,
-                max_tokens=MAX_TOKENS_JSON,
+                max_tokens=limit,
+                temperature=0,
                 system=[
                     {
                         "type": "text",
@@ -432,7 +455,9 @@ class LLMClient:
                     "Claude JSON call failed; falling back to the fallback LLM",
                     extra={"error_type": type(exc).__name__},
                 )
-                raw_text = self._gemini_complete(system_prompt, gemini_messages, MAX_TOKENS_JSON)
+                raw_text = self._gemini_complete(
+                    system_prompt, gemini_messages, limit, deterministic=True
+                )
             elif isinstance(exc, tenacity.RetryError):
                 raise LLMCallError(
                     f"Claude JSON call failed after {_MAX_ATTEMPTS} attempts."
@@ -568,6 +593,7 @@ class LLMClient:
         self,
         user_prompt: str,
         system_prompt: str,
+        max_tokens: int | None = None,
     ) -> Any:
         """
         Call Claude and return the response parsed as JSON (dict or list).
@@ -583,7 +609,7 @@ class LLMClient:
             extra={"model": self._model_name, "prompt_chars": len(user_prompt)},
         )
         result = await asyncio.wait_for(
-            asyncio.to_thread(self._call_json_sync, system_prompt, user_prompt),
+            asyncio.to_thread(self._call_json_sync, system_prompt, user_prompt, max_tokens),
             timeout=CALL_TIMEOUT_SECONDS,
         )
         logger.info("LLM JSON call complete", extra={"model": self._model_name})

@@ -60,3 +60,4 @@ interview_FamPay_Security.md
 # ── Local backups and build artifacts ─────────────────────────────────────
 *.backup_*
 tsconfig.tsbuildinfo
+lexguard_cache.db

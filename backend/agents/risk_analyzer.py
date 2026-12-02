@@ -52,7 +52,9 @@ GeminiClient = LLMClient
 GeminiCallError = LLMCallError
 GeminiParseError = LLMParseError
 
+from core.filing_policy import filing_overall, is_filing, judge_filing_clause
 from core.legal_duty import is_legal_duty_clause
+from core.risk_rubric import normalize_factors, overall_score, score_clause
 
 logger = logging.getLogger(__name__)
 
@@ -60,49 +62,58 @@ logger = logging.getLogger(__name__)
 # System prompt — Agent 2 persona and output specification
 # ─────────────────────────────────────────────────────────────────────────────
 
-_SYSTEM_PROMPT: str = """You are a legal risk analysis expert. You receive a list of contractual clauses that have already been extracted and labeled. Your job is to score the risk of each clause for the person being asked to sign.
+_SYSTEM_PROMPT: str = """You are Agent 2 of LexGuard, a legal risk assessor. You receive clauses that were already split out of a document and labelled. For each clause you answer a fixed set of FACTUAL questions. You do NOT give a numeric score: LexGuard's code computes the score from your answers with a fixed public rubric, so that the same clause gets the same score whichever AI model is running. Your job is to answer each question accurately and literally from the clause text.
 
-CRITICAL: Return ONLY valid JSON matching the schema below. No markdown, no code fences, no explanation. Just raw JSON.
+WHO "THE READER" IS
+The reader is the person who uploaded the document and would be bound by it: the person signing, the user accepting terms, the employee, the freelancer, the tenant. "The other party" is whoever drafted or benefits from the clause (employer, client, company, landlord, platform).
 
-SCHEMA:
+OUTPUT: ONLY valid JSON, no markdown, no code fences, no commentary.
 {
-  "document_type": "<string matching the input document_type>",
-  "overall_score": <float 1.0–10.0, weighted average severity of all clauses>,
-  "red_count": 0,
-  "yellow_count": 0,
-  "green_count": 0,
   "clauses": [
     {
-      "clause_id": "<same clause_id from input — do not change>",
-      "clause_type": "<same clause_type from input — do not change>",
-      "original_text": "<same original_text from input — do not change>",
-      "is_ambiguous": <true|false from input>,
-      "ambiguity_note": <null or string from input>,
-      "contradicts_clause_ids": <array from input>,
-      "severity_score": <float 1.0–10.0>,
-      "risk_level": "<RED|YELLOW|GREEN>",
-      "risk_label": "<HIGH|MEDIUM|LOW>",
-      "risk_category": "<financial|privacy|employment|intellectual_property|compliance|termination|arbitration|liability|data_collection|auto_renewal|general>",
-      "benchmark_comparison": "<string: how this clause compares to industry standard>",
-      "is_predatory": <true|false>
+      "clause_id": "<exactly as given>",
+      "risk_category": "<financial | privacy | employment | intellectual_property | compliance | termination | arbitration | liability | data_collection | auto_renewal | general>",
+      "factors": {
+        "burden": "<reader | both | other_party | none>",
+        "one_sided": <true | false>,
+        "money_exposure": "<none | capped | uncapped>",
+        "rights_waived": [<zero or more of: "court_access", "class_action", "jury_trial", "ip_ownership", "future_work", "data_control", "termination_right", "refund", "moral_rights">],
+        "unilateral_change": <true | false>,
+        "hard_to_exit": <true | false>,
+        "scope": "<none | narrow | broad | extreme>",
+        "market": "<standard | stricter | extreme>"
+      },
+      "benchmark_comparison": "<one sentence, max 160 characters>"
     }
   ]
 }
 
-SCORING RULES:
-1. severity_score 7.0–10.0 → risk_level=RED, risk_label=HIGH (very harmful clauses)
-2. severity_score 4.0–6.9 → risk_level=YELLOW, risk_label=MEDIUM (notable risk, common but worth negotiating)
-3. severity_score 1.0–3.9 → risk_level=GREEN, risk_label=LOW (standard, acceptable clauses)
-4. is_predatory=true when the clause goes significantly beyond industry standard to favor the drafter at the signer's expense
-5. benchmark_comparison MUST reference specific industry norms (e.g. "Standard non-competes are 6-12 months; this is 24 months")
-6. risk_category MUST be one of the exact strings in the schema
-7. red_count, yellow_count, green_count in the output must be 0 — they will be auto-computed
-8. overall_score is the weighted average of severity scores — weight RED clauses 2x, YELLOW 1x, GREEN 0.5x
-9. Preserve clause_id, clause_type, original_text, is_ambiguous, ambiguity_note, contradicts_clause_ids exactly from input
-10. Every clause from input MUST appear in output — do not drop any
-11. A clause that only restates a duty the signer already owes by law (e.g. do not alter evidence,
-    do not influence witnesses, do not bribe, do not obstruct justice) is standard and not a business
-    risk: severity_score 1.0–2.0, risk_level=GREEN, is_predatory=false."""
+HOW TO ANSWER EACH FACTOR (answer from the words of the clause, not from what such clauses usually say):
+- burden: who ends up worse off or carrying the risk because of this clause.
+  reader = the reader must do, pay, give up or bear something, OR the other side's duty to the reader is delayed, weakened, made optional or discretionary (e.g. "Client may withhold payment at its discretion", "payment within 120 days", "Company may suspend the service at any time").
+  other_party = only the other side carries a real, firm obligation in the reader's favour (e.g. "Client shall pay each invoice within 30 days").
+  both = genuinely mutual. none = definitions, headings, purely informational text.
+- one_sided: true if the clause binds or burdens one side and the matching duty for the other side is missing (e.g. only the reader indemnifies, only the company may terminate). false if it is mutual or neutral. The basic exchange of the deal is NOT one-sided: the reader delivering the work, the client paying for it, or the client receiving the paid deliverable.
+- money_exposure: can this clause make the reader pay money (damages, fees, penalties, indemnity, refunds withheld)?
+  none = no money at stake for the reader. capped = an amount, cap or formula limits it. uncapped = no limit stated, or "any and all" losses/costs.
+- rights_waived: list only rights the TEXT takes away or restricts. court_access = must arbitrate / cannot sue. class_action = no class or collective action. jury_trial = jury waiver. ip_ownership = the reader loses rights BEYOND the paid deliverable: inventions or ideas unrelated to the work, work made on personal time, pre-existing tools, or ownership passing before payment. Transferring the finished deliverable the client pays for is NOT ip_ownership. future_work = limits who the reader can work for, compete with or solicit later. data_control = personal data may be shared, sold, kept indefinitely or used beyond the service. termination_right = reader cannot end the agreement, or only with a penalty. refund = no refunds. moral_rights = waiver of attribution/integrity rights. Empty list if none.
+- unilateral_change: true if the other party may, by itself and without the reader's agreement, change prices, terms or scope, or decide whether it performs at all ("at its sole discretion", "for any reason", "as Client deems").
+- hard_to_exit: true if leaving requires a long notice period (more than 30 days), a fee, a narrow cancellation window, or if the term renews automatically.
+- scope: how far the clause reaches in time, place or subject.
+  none = no duration/territory/breadth element. narrow = limited and specific (e.g. 6 months, one city, named clients). broad = wide but common (e.g. 12 months, one country, "similar services"). extreme = unusually wide (e.g. 2+ years for a non-compete, worldwide, "any business", perpetual, "all inventions whether or not related").
+- market: compared with what is normal for THIS kind of document and clause.
+  standard = what you would expect in a fair, typical version. stricter = tougher on the reader than usual but seen in practice. extreme = far outside normal practice, the kind of term a lawyer would strike.
+
+RULES
+1. Return exactly one entry per clause_id you were given. Never skip, merge or invent clauses.
+2. Do not copy the clause text back. Only the fields above.
+3. If the clause is a heading, a definition, a signature block, a statement of fact or boilerplate with no effect on the reader: burden "none", one_sided false, money_exposure "none", rights_waived [], scope "none", market "standard".
+4. A clause that only restates a duty the reader already owes by law (do not alter evidence, do not influence witnesses, do not bribe, obey the law, do not obstruct justice): burden "none", market "standard", no rights waived. Promising to obey the law costs nothing.
+5. Mutual clauses (both sides get the same right or duty) are never one_sided.
+6. Answer "stricter" or "extreme" for market only when you can name the normal practice it departs from in benchmark_comparison.
+7. benchmark_comparison: state the concrete norm and how this clause compares, with numbers when the clause has them. Good: "Freelance non-competes are rarely enforced beyond 6–12 months; this one runs 24 months worldwide." Bad: "This clause is somewhat risky." If the clause is standard, say what makes it standard.
+8. Do not let the document's tone, length or the presence of other harsh clauses change your answer for this clause. Judge each clause on its own words.
+9. risk_category: the area the risk falls in. Use "general" when none fits."""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -195,11 +206,11 @@ class RiskAnalyzerAgent:
         clauses_block = "\n\n".join(clauses_text)
 
         return (
-            f"Analyze the following {len(extractor_output.clauses)} clauses from a "
-            f"'{extractor_output.document_type}' document. "
-            f"Score each for risk severity from the perspective of the person signing.\n\n"
+            f"Document type: '{extractor_output.document_type}'. "
+            f"Answer the factor questions for each of these {len(extractor_output.clauses)} clauses, "
+            f"from the point of view of the reader (the person who would be bound).\n\n"
             f"{clauses_block}\n\n"
-            f"Return the complete JSON object with all clauses scored."
+            f"Return the JSON object with exactly {len(extractor_output.clauses)} entries in \"clauses\"."
         )
 
     def _coerce_clause(self, raw: dict[str, Any], idx: int) -> dict[str, Any]:
@@ -212,8 +223,25 @@ class RiskAnalyzerAgent:
           - risk_category not in valid set → defaults to 'general'
           - Missing fields → sensible defaults
         """
+        # Model-independent path: the model answered the rubric questions, code computes
+        # the score (core/risk_rubric.py). A model-supplied severity_score is ignored then.
+        from_rubric = isinstance(raw.get("factors"), dict)
+        if from_rubric:
+            rubric = score_clause(
+                str(raw.get("clause_type", "general")),
+                raw["factors"],
+                is_ambiguous=bool(raw.get("is_ambiguous", False)),
+            )
+            raw["severity_score"] = rubric.score
+            raw["is_predatory"] = rubric.is_predatory
+            raw["risk_level"] = None  # re-derived from the score below
+            raw["factors"] = normalize_factors(raw["factors"])
+
         # Clamp severity_score
-        score = float(raw.get("severity_score", 5.0))
+        try:
+            score = float(raw.get("severity_score", 5.0))
+        except (TypeError, ValueError):
+            score = 5.0
         score = max(1.0, min(10.0, score))
         # Legal-duty clauses (do not alter evidence / influence witnesses, ...) are
         # standard, not a risk: deterministic override of whatever the model scored.
@@ -225,18 +253,19 @@ class RiskAnalyzerAgent:
 
         # Derive risk_level from score if missing or invalid
         valid_levels = {"RED", "YELLOW", "GREEN"}
-        level = str(raw.get("risk_level", "")).upper()
-        if level not in valid_levels:
+        level = str(raw.get("risk_level") or "").upper()
+        if from_rubric or level not in valid_levels:
+            if not from_rubric:
+                logger.warning(
+                    "Model returned invalid risk_level — derived from score",
+                    extra={"clause_id": raw.get("clause_id"), "score": score},
+                )
             if score >= 7.0:
                 level = "RED"
             elif score >= 4.0:
                 level = "YELLOW"
             else:
                 level = "GREEN"
-            logger.warning(
-                "Gemini returned invalid risk_level — derived from score",
-                extra={"clause_id": raw.get("clause_id"), "score": score, "derived": level},
-            )
         raw["risk_level"] = level
 
         # risk_label is always computed by Pydantic — but must be a valid string here
@@ -360,6 +389,10 @@ class RiskAnalyzerAgent:
 
         raw["clauses"] = coerced_clauses
 
+        # When scores came from the rubric, the document score comes from code too.
+        if any(isinstance(c.get("factors"), dict) for c in coerced_clauses):
+            raw["overall_score"] = overall_score([c["severity_score"] for c in coerced_clauses])
+
         try:
             return RiskAnalyzerOutput(**raw)
         except ValidationError as exc:
@@ -368,6 +401,33 @@ class RiskAnalyzerAgent:
                 extra={"errors": exc.errors()},
             )
             raise
+
+    def _run_filing(self, extractor_output: ExtractorOutput) -> RiskAnalyzerOutput:
+        """Court filings are scored by rules (core/filing_policy.py): no LLM call, same result every run."""
+        logger.info(
+            "Agent 2 scoring court filing by rules (no LLM call)",
+            extra={"clause_count": len(extractor_output.clauses)},
+        )
+        scored = []
+        for c in extractor_output.clauses:
+            j = judge_filing_clause(c.original_text)
+            level = "RED" if j.score >= 7.0 else "YELLOW" if j.score >= 4.0 else "GREEN"
+            scored.append(
+                {
+                    "clause_id": c.clause_id,
+                    "severity_score": j.score,
+                    "risk_level": level,
+                    "risk_category": "compliance",
+                    "benchmark_comparison": j.note,
+                    "is_predatory": False,
+                }
+            )
+        raw = {
+            "document_type": extractor_output.document_type,
+            "overall_score": filing_overall([s["severity_score"] for s in scored]),
+            "clauses": scored,
+        }
+        return self._parse_response(raw, extractor_output)
 
     async def run(self, extractor_output: ExtractorOutput) -> RiskAnalyzerOutput:
         """
@@ -395,6 +455,9 @@ class RiskAnalyzerAgent:
                 document_type=extractor_output.document_type,
             )
 
+        if is_filing(extractor_output.document_type):
+            return self._run_filing(extractor_output)
+
         logger.info(
             "Agent 2 (Risk Analyzer) starting",
             extra={"clause_count": len(extractor_output.clauses)},
@@ -414,6 +477,7 @@ class RiskAnalyzerAgent:
         raw_response = await self._client.generate_json(
             user_prompt=user_prompt,
             system_prompt=_SYSTEM_PROMPT,
+            max_tokens=600 + 200 * len(extractor_output.clauses),  # ~1 factor block per clause
         )
 
         logger.info(

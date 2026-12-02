@@ -18,3 +18,9 @@ def _no_gemini_fallback_by_default(monkeypatch):
     monkeypatch.delenv("GEMINI_REASONING_EFFORT", raising=False)
     for name in ("FALLBACK_API_KEY", "FALLBACK_BASE_URL", "FALLBACK_MODEL_NAME", "GROQ_API_KEY", "GROQ_MODEL_NAME", "GROQ_REASONING_EFFORT"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_analysis_cache(monkeypatch, tmp_path):
+    """Every test gets its own empty analysis cache, so no test sees another's results."""
+    monkeypatch.setenv("LEXGUARD_CACHE_DB", str(tmp_path / "cache.db"))

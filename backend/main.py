@@ -36,6 +36,7 @@ from core.history import (
     list_analyses,
     save_analysis,
 )
+from core.cache import get_cached, make_key, put_cached
 from core.logging_config import setup_logging
 from core.document_parser import parse_document
 from core.ocr_handler import ocr_pdf_bytes
@@ -276,6 +277,7 @@ async def parse_endpoint(
 async def analyze_endpoint(
     request: Request,
     file: UploadFile = File(...),
+    refresh: bool = False,
 ) -> AnalyzeResponse:
     """
     Upload a PDF or DOCX contract and receive a complete risk intelligence report.
@@ -299,6 +301,28 @@ async def analyze_endpoint(
 
     _validate_file_type(file)
     file_bytes = await _read_and_validate(file)
+
+    # Same file again -> reuse the finished analysis (no LLM calls, identical report).
+    cache_key = make_key(file_bytes)
+    client_id = request.headers.get("X-Client-ID", "anonymous")
+    if not refresh:
+        hit = await asyncio.to_thread(get_cached, cache_key)
+        if hit:
+            cached_response, cached_text = hit
+            response = AnalyzeResponse(**cached_response)
+            response.filename = file.filename or response.filename
+            response.served_from_cache = True
+            record_id = str(uuid.uuid4())
+            response.analysis_id = record_id
+            try:
+                await asyncio.to_thread(
+                    save_analysis, client_id, response.model_dump(), cached_text, record_id
+                )
+            except Exception as exc:
+                logger.warning("History save failed", extra={"error": str(exc)})
+            logger.info("Analysis served from cache", extra={"request_id": request_id})
+            return response
+
     result = await _extract_text(file_bytes, file.filename or "document")
 
     logger.info(
@@ -358,9 +382,11 @@ async def analyze_endpoint(
     # We generate the record id up front and stamp it onto the response so the
     # client can chat about this analysis later; the document text is stored so
     # the chat endpoint can rebuild context server-side.
-    client_id = request.headers.get("X-Client-ID", "anonymous")
     record_id = str(uuid.uuid4())
     response.analysis_id = record_id
+    await asyncio.to_thread(
+        put_cached, cache_key, response.model_dump(), result["extracted_text"]
+    )
     try:
         await asyncio.to_thread(
             save_analysis,

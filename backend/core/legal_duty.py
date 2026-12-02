@@ -35,6 +35,8 @@ _DUTY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\b(alter\w*|destroy\w*|delet\w*|falsif\w*|tamper\w*|conceal\w*|fabricat\w*)\b[^.;]{0,60}\bevidence\b",
         # influencing / intimidating witnesses
         r"\b(influenc\w*|intimidat\w*|coerc\w*|tamper\w*|bribe\w*|threaten\w*)\b[^.;]{0,60}\bwitness\w*",
+        # inducement / threat / promise to a person who knows the facts (bail-condition wording)
+        r"\b(inducement|threat|promise)\b[^.;]{0,80}\b(person|persons|witness\w*)\b[^.;]{0,60}\b(acquainted|facts)\b",
         # obstruction of justice
         r"\bobstruct\w*\b[^.;]{0,40}\b(justice|investigation|proceeding)",
         # bribery / corruption / money laundering / fraud as prohibited conduct

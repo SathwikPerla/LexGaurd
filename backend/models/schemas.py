@@ -307,6 +307,7 @@ class AnalyzeResponse(BaseModel):
     report: NegotiationAdvisorOutput
     agents_completed: List[str] = Field(default_factory=list)
     analysis_id: str = ""  # history record id; used to chat about this analysis
+    served_from_cache: bool = False  # True when an identical earlier upload was reused
 
 
 # ─────────────────────────────────────────────────────────────────────────────
